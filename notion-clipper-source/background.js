@@ -1,5 +1,5 @@
 import { signIn, signOut, accessToken, completeSignIn } from "./auth.js";
-import { addHighlight, siteOf, pending as pendingHighlights, readHighlights, writeHighlights } from "./highlights.js";
+import { addHighlight, imageSrc, menuItemId, menuLabel, menuTargets, parseMenuItemId, siteOf, pending as pendingHighlights, readHighlights, writeHighlights } from "./highlights.js";
 import { normalizeId, useTokenSource } from "./mcp.js";
 import { clipTo, flushHighlights } from "./clip.js";
 
@@ -76,28 +76,51 @@ browser.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // does: the popup is destroyed the moment focus moves, and a context-menu click
 // or a shortcut has to work with no popup open at all.
 
-const MENU_ID = "slipclip-highlight";
 const CLIP_MENU_ID = "slipclip-clip";
+
+// What the menus depend on. A change to any of these rebuilds them.
+const MENU_KEYS = ["parent", "parentType", "parentTitle", "parentChildren", "destinations"];
+
+// Right-click menus are built before they are opened - Chrome has no hook for
+// building one at the click - so they follow the destination picked in the popup
+// and the databases found inside it. With one possible destination the item is
+// a plain click; with several, a submenu of them.
+function addClipMenu(kind, title, contexts, targets) {
+  if (targets.length < 2) {
+    browser.contextMenus.create({ id: menuItemId(kind, targets[0]?.id), title, contexts });
+    return;
+  }
+  browser.contextMenus.create({ id: kind, title, contexts });
+  for (const t of targets) {
+    browser.contextMenus.create({ id: menuItemId(kind, t.id), parentId: kind, title: menuLabel(t), contexts });
+  }
+}
+
+async function buildMenus() {
+  const targets = menuTargets(await browser.storage.local.get(MENU_KEYS));
+  await browser.contextMenus.removeAll();
+  browser.contextMenus.create({ id: CLIP_MENU_ID, title: "Clip page to Notion", contexts: ["page"] });
+  // Registered for a selection or an image only, so neither can fire empty.
+  addClipMenu("hl", "Clip highlight to Notion", ["selection"], targets);
+  addClipMenu("img", "Clip image to Notion", ["image"], targets);
+}
+
+// One build at a time: two overlapping would each remove the other's items and
+// create the same ids twice.
+let building = Promise.resolve();
+const rebuildMenus = () => {
+  building = building.then(buildMenus).catch((e) => console.error("menu build failed:", e));
+};
 
 // Firefox for Android has neither contextMenus nor commands, so both triggers
 // are registered behind a check - touching a missing namespace at top level
 // throws and takes the whole worker, and with it sign-in, down with it.
 if (browser.contextMenus) {
-  // A menu survives a worker restart, but reloading during development would
-  // duplicate it, so start from empty every install.
-  browser.runtime.onInstalled.addListener(async () => {
-    await browser.contextMenus.removeAll();
-    browser.contextMenus.create({
-      id: MENU_ID,
-      title: "Clip highlight to Notion",
-      // Registered for selections only, so this path can never fire empty.
-      contexts: ["selection"]
-    });
-    browser.contextMenus.create({
-      id: CLIP_MENU_ID,
-      title: "Clip page to Notion",
-      contexts: ["page"]
-    });
+  // Built on every start, not just on install: a build is cheap, and a menu from
+  // an older version or an earlier choice is then never what is shown.
+  rebuildMenus();
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && MENU_KEYS.some((k) => k in changes)) rebuildMenus();
   });
 }
 
@@ -120,7 +143,7 @@ async function flash(text, color) {
 
 const flashEmpty = () => flash("!", "#c0392b");
 
-async function captureNow({ text, url, title }) {
+async function captureNow({ text, url, title, image, target }) {
   const body = String(text || "").replace(/\s+/g, " ").trim();
   if (!body) return flashEmpty();
   if (!url) return;
@@ -128,6 +151,9 @@ async function captureNow({ text, url, title }) {
   const list = await readHighlights();
   const { list: next, added } = addHighlight(list, {
     text: body,
+    // Where it was clipped to, when the menu said; absent, it goes to the default.
+    ...(target?.id && { target }),
+    ...(image && { image }),
     note: "",
     url,
     title: title || url,
@@ -214,14 +240,34 @@ async function quickClip(tab) {
   await runClip(tab.id, { parentId, known: parentType || "" });
 }
 
-browser.contextMenus?.onClicked.addListener((info, tab) => {
+// The destination a menu item stands for. The type is looked up again at the
+// click: it may have been settled since the menu was built.
+async function targetFor(id) {
+  if (!id) return undefined;
+  const found = menuTargets(await browser.storage.local.get(MENU_KEYS)).find((t) => t.id === id);
+  return { id, type: found?.type || "" };
+}
+
+browser.contextMenus?.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === CLIP_MENU_ID) return void quickClip(tab);
-  if (info.menuItemId !== MENU_ID) return;
-  // The click data carries both of these, so this path needs no activeTab grant
+  const item = parseMenuItemId(info.menuItemId);
+  if (!item) return;
+  // The click data carries all of these, so this path needs no activeTab grant
   // and no injection - which is why it still works where the browser blocks
   // extensions from running.
-  capture({ text: info.selectionText, url: info.pageUrl || tab?.url, title: tab?.title })
-    .catch((e) => console.error("highlight capture failed:", e));
+  const url = info.pageUrl || tab?.url;
+  try {
+    const target = await targetFor(item.id);
+    if (item.kind === "hl") return await capture({ text: info.selectionText, url, title: tab?.title, target });
+
+    // Notion loads the image from its address, so one that lives only in the
+    // page (a data: or blob: image) cannot be clipped.
+    const image = imageSrc(info.srcUrl);
+    if (!image) return await flashEmpty();
+    await capture({ text: `Image from ${siteOf(url) || "the web"}`, image, url, title: tab?.title, target });
+  } catch (e) {
+    console.error("clip from the menu failed:", e);
+  }
 });
 
 browser.commands?.onCommand.addListener(async (name, tab) => {

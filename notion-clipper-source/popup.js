@@ -204,6 +204,10 @@ async function expandPage(id, { silent = false } = {}) {
   try {
     const raw = await mcpTool("notion-fetch", { id });
     const kids = parseChildDatabases(raw);
+    // The right-click menu offers these too, and only the worker can build it, so
+    // they are kept - an empty list included, or a page's old ones would linger.
+    // The destination may have changed while Notion was answering.
+    if (dest.id === id) await browser.storage.local.set({ parentChildren: { id, items: kids } });
     if (!kids.length) {
       console.debug("notion-fetch returned no <database> tags:", raw);
       if (!silent) say("No databases inside that page.");

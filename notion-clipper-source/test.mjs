@@ -4,8 +4,8 @@ import { pkceChallenge, hasWebAuthFlow, redirectUri, completeSignIn, accessToken
 import { normalizeId, parseResults, parseSSE, errorText, unwrapPayload, useTokenSource } from "./mcp.js";
 import { optionLabel, parseChildDatabases, togglePin } from "./popup.js";
 import { buildMarkdown, formatDuration, clipProperties, tagsColumn, notionLink, rememberClip, findClip, noteCallout, addTagsStatement, getTabData, clipTo, flushHighlights } from "./clip.js";
-import { extractPage } from "./extract.js";
-import { canonicalUrl, siteOf, addHighlight, pending, applyMapping, parseDataSourceId, parseProperties, matchProperties, parseFetchKind, highlightPage, flushPending, prune, readHighlights, writeHighlights } from "./highlights.js";
+import { extractPage, probeImages } from "./extract.js";
+import { canonicalUrl, siteOf, addHighlight, pending, applyMapping, parseDataSourceId, parseProperties, matchProperties, parseFetchKind, highlightPage, flushPending, prune, readHighlights, writeHighlights, dedupeKey, imageSrc, notionImages, escapeTags, plainText, imageBlock, imageFilename, storedImage, menuTargets, menuLabel, menuItemId, parseMenuItemId } from "./highlights.js";
 
 // RFC 7636 Appendix B test vector
 assert.equal(
@@ -333,6 +333,30 @@ assert.deepEqual(
 );
 assert.equal(parseDataSourceId(fetchedDatabase), "55555555-5555-4555-8555-555555555555", "and its data source");
 assert.equal(matchProperties(readingList).url.name, "URL", "highlights can map a real database too");
+
+// A real database with text columns, fetched from Notion on 2026-11-30: a
+// rich-text column arrives as type "text", not "rich_text", and the author, site
+// and note columns were silently left empty until it was read as one.
+const realWithText = parseProperties(JSON.stringify({
+  metadata: { type: "database" },
+  text: '<data-source url="{{collection://428542df-8f34-8157-9ff6-000b58037c61}}">\n<data-source-state>\n'
+    + JSON.stringify({ schema: {
+      Author: { name: "Author", type: "text" },
+      Name: { name: "Name", type: "title" },
+      Note: { name: "Note", type: "text" },
+      Published: { name: "Published", type: "date" },
+      Site: { name: "Site", type: "text" },
+      Tags: { name: "Tags", options: [{ name: "survey", color: "blue" }], type: "multi_select" },
+      "userDefined:URL": { name: "URL", type: "url" }
+    } })
+    + "\n</data-source-state>\n</data-source>"
+}));
+assert.equal(realWithText.find((p) => p.name === "Author").type, "RICH_TEXT", "Notion's text column is a rich-text column");
+assert.deepEqual(
+  clipProperties({ title: "T", url: "https://e.com/a", author: "Ann", siteName: "E.com", note: "why", published: "2026-11-19" }, realWithText, { tags: ["survey"] }),
+  { Name: "T", "userDefined:URL": "https://e.com/a", Author: "Ann", Site: "E.com", Note: "why", "date:Published:start": "2026-11-19", "date:Published:is_datetime": 0, Tags: '["survey"]' },
+  "a clip into a real database fills author, site and note too"
+);
 
 // A clip into a database fills its columns, not just the title.
 const clipped = { title: "An Article", url: "https://example.com/a", author: "Ann", siteName: "Example", published: "2026-09-01" };
@@ -671,6 +695,13 @@ assert.equal(
   "",
   "an unparseable src drops the image, not the article"
 );
+  const longOne = image.replacement("", { getAttribute: (n) => ({ src: "https://e.com/a.png", alt: "a".repeat(900) + "\uD83D\uDE00", title: "t (x) ".repeat(300) }[n] ?? null) });
+  const [, altOut, , titleOut] = /^!\[(.*?)\]\((\S+) "(.*)"\)$/s.exec(longOne) ? ["", ...(/^!\[(.*?)\]\((\S+) "(.*)"\)$/s.exec(longOne).slice(1))] : [];
+  assert.ok(altOut.length <= 500 && titleOut.length <= 200, "a long alt text and title are cut to a sentence or two");
+  assert.ok(longOne.isWellFormed(), "and never in the middle of a surrogate pair");
+  for (const [src, why] of [["n:default", "a parseable address that is not http(s)"], ["javascript:void(0)", "a javascript: address"], ["ftp://e.com/a.png", "an ftp address"], ["https://e.com/" + "x".repeat(2100), "an address over 2000 characters"]]) {
+    assert.equal(image.replacement("", img({ src })), "", `an image with ${why} is dropped, not sent to Notion`);
+  }
 
 delete globalThis.document;
 delete globalThis.location;
@@ -768,16 +799,50 @@ assert.ok(wiki.includes("[Python](https://en.wikipedia.org/wiki/Python_%28progra
   assert.equal(edge.truncated, true);
   assert.ok(edge.body.endsWith("\n```"), "truncated fenced code block is closed");
 
+  // Tables are built from the DOM: turndown-plugin-gfm keeps a table whose
+  // <tbody> follows a <caption> as raw HTML, and splits a row whose cell holds
+  // a paragraph. The rule takes every table; `service.turndown(cell)` is faked
+  // to hand back what each cell holds.
   const safeTable = capturedService.rules.safeTable;
   assert.ok(safeTable, "extractPage registers a safeTable rule");
-  assert.equal(safeTable.filter({ nodeName: "TABLE", rows: [] }), true, "empty table is caught before gfm crashes");
-  assert.equal(safeTable.replacement("", { nodeName: "TABLE", rows: [] }), "", "empty table renders nothing");
-  const headerless = { nodeName: "TABLE", rows: [{ parentNode: { nodeName: "TBODY", firstChild: null }, childNodes: [{ nodeName: "TD" }] }] };
-  assert.equal(safeTable.filter(headerless), true, "headerless table is caught instead of emitting raw HTML");
+  assert.equal(safeTable.filter, "table", "it takes every table, so none is left to gfm's keep() as raw HTML");
+  capturedService.turndown = (n) => n.md ?? "";
+  const cell = (md, colspan = null) => ({ md, getAttribute: (n) => (n === "colspan" ? colspan : null) });
+  const table = (rows, extra = {}) => ({ nodeName: "TABLE", rows: rows.map((cells) => ({ cells })), caption: null, querySelector: () => null, ...extra });
+
+  assert.equal(safeTable.replacement("", table([])), "", "empty table renders nothing");
+  assert.equal(safeTable.replacement("", table([[cell("")], [cell(" ")]])), "", "a table of empty cells renders nothing");
   assert.equal(
-    safeTable.replacement("\n| A | B |\n| C | D |\n", headerless),
-    "\n\n| A | B |\n| --- | --- |\n| C | D |\n\n",
-    "headerless table becomes valid GFM instead of raw <table> HTML"
+    safeTable.replacement("", table([[cell("A"), cell("B")], [cell("1"), cell("2")]])),
+    "\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n",
+    "a data table becomes a pipe table, its first row the header"
+  );
+  assert.equal(
+    safeTable.replacement("", table([[cell("A"), cell("B")], [cell("1"), cell("2")]], { caption: { md: "Summary\nof types" } })),
+    "\n\nSummary of types\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n",
+    "a caption sits on a line above the table, not in the header row"
+  );
+  assert.equal(
+    safeTable.replacement("", table([[cell("A"), cell("B")], [cell("one\n\ntwo\n- x"), cell("a|b")]])),
+    "\n\n| A | B |\n| --- | --- |\n| one two - x | a\\|b |\n\n",
+    "a cell with paragraphs or a list stays on its row, and a pipe in it is escaped"
+  );
+  assert.equal(
+    safeTable.replacement("", table([[cell("A"), cell("B"), cell("C")], [cell("Wide", "2"), cell("x")], [cell("1")]])),
+    "\n\n| A | B | C |\n| --- | --- | --- |\n| Wide |  | x |\n| 1 |  |  |\n\n",
+    "a colspan keeps the columns aligned, and a short row is padded"
+  );
+  assert.equal(
+    safeTable.replacement("", table([[cell("Left\n\nside"), cell("Right")]], { querySelector: () => ({}) })),
+    "\n\nLeft\n\nside\n\nRight\n\n",
+    "a table with tables inside is layout: its cells come out as paragraphs"
+  );
+  const huge = safeTable.replacement("", table(Array.from({ length: 150000 }, (_, i) => [cell(`r${i}`), cell("x")])));
+  assert.equal(huge.split("\n").filter((l) => /^\| r/.test(l)).length, 600, "a huge table is cut at 600 rows (header included) - and 150,000 rows do not overflow the stack");
+  assert.equal(
+    safeTable.replacement("", table([[cell("Only")], [cell("column")]])),
+    "\n\nOnly\n\ncolumn\n\n",
+    "so is a single column"
   );
 
   // Quotes in image title and parens in image URL are escaped.
@@ -792,6 +857,48 @@ assert.ok(wiki.includes("[Python](https://en.wikipedia.org/wiki/Python_%28progra
   globalThis.Readability = class { parse() { return null; } };
   const noBody = extractPage();
   assert.equal(noBody.body, "", "null document.body falls back cleanly without throwing");
+
+  delete globalThis.document;
+  delete globalThis.location;
+  delete globalThis.getSelection;
+  delete globalThis.Readability;
+  delete globalThis.TurndownService;
+  delete globalThis.turndownPluginGfm;
+}
+
+// 5b. A page with no <title> takes its first heading; a cut at the size cap falls
+// on a line; a bare image is clipped as the image.
+{
+  const make = (extra = {}) => ({
+    title: "",
+    contentType: "text/html",
+    body: null,
+    querySelector: (sel) => (sel === "h1" ? { textContent: "  A\n   heading " } : null),
+    querySelectorAll: () => [],
+    cloneNode: () => globalThis.document,
+    ...extra
+  });
+  const run = (md, doc, href = "https://example.com/p") => {
+    globalThis.document = doc;
+    globalThis.location = { href };
+    globalThis.getSelection = () => null;
+    globalThis.Readability = class { parse() { return { content: "<p>x</p>" }; } };
+    globalThis.TurndownService = class { constructor() { this.rules = {}; } addRule() { return this; } turndown() { return md; } };
+    globalThis.turndownPluginGfm = { gfm: () => {} };
+    return extractPage();
+  };
+
+  assert.equal(run("Hello.", make()).title, "A heading", "no <title>: the first heading names the clip");
+  assert.equal(run("Hello.", make({ title: "Real title" })).title, "Real title", "a <title> still wins");
+
+  const long = run("x".repeat(59990) + "\n" + "y".repeat(500), make());
+  assert.equal(long.truncated, true);
+  assert.equal(long.body, "x".repeat(59990), "the cut backs up to the end of a line instead of splitting one");
+  assert.equal(run("z".repeat(61000), make()).body.length, 60000, "with no line to back up to, it cuts at the cap");
+
+  const bare = run("", make({ contentType: "image/png", title: "pic.png (800×600)" }), "https://upload.example.com/a/pic_(1).png");
+  assert.equal(bare.body, "![](https://upload.example.com/a/pic_%281%29.png)", "a bare image is clipped as the image");
+  assert.equal(bare.kind, "link");
 
   delete globalThis.document;
   delete globalThis.location;
@@ -829,7 +936,7 @@ assert.ok(wiki.includes("[Python](https://en.wikipedia.org/wiki/Python_%28progra
   useTokenSource(async () => "tok");
   globalThis.browser = {
     scripting: {
-      executeScript: async ({ func }) => func ? [{
+      executeScript: async ({ func, args }) => func === probeImages ? [{ result: { image: args[0].image, icon: args[0].icon } }] : func ? [{
         result: {
           url: "https://example.com/post",
           title: "My Post",
@@ -884,6 +991,99 @@ assert.ok(wiki.includes("[Python](https://en.wikipedia.org/wiki/Python_%28progra
   assert.equal(clipStore.clipped.length, 1, "clip history recorded the save");
 
   globalThis.fetch = realFetch;
+  delete globalThis.browser;
+}
+
+// 7b. A cover or icon is only kept when the page can load it at a usable size.
+// Notion never checks the address it is given and saves a blank banner or icon
+// slot for one that does not display.
+{
+  const sizes = {
+    "https://x.test/cover.jpg": [1200, 630],
+    "https://x.test/pixel.gif": [1, 1],
+    "https://x.test/icon.png": [180, 180],
+    "https://x.test/tiny.ico": [16, 16],
+    "https://x.test/dot.ico": [8, 8],
+    "https://x.test/logo.svg": [0, 0],
+    "https://x.test/logo.svg?v=2": [0, 0]
+  };
+  const requested = [];
+  globalThis.Image = class {
+    set src(value) {
+      requested.push({ src: value, referrerPolicy: this.referrerPolicy });
+      const size = sizes[value];
+      if (value.includes("hang")) return; // never settles
+      setTimeout(() => {
+        if (!size) return this.onerror?.();
+        [this.naturalWidth, this.naturalHeight] = size;
+        this.onload?.();
+      }, 0);
+    }
+  };
+
+  assert.deepEqual(
+    await probeImages({ image: "https://x.test/cover.jpg", icon: "https://x.test/icon.png" }),
+    { image: "https://x.test/cover.jpg", icon: "https://x.test/icon.png" },
+    "images that load at a usable size are kept"
+  );
+  assert.ok(requested.every((r) => r.referrerPolicy === "no-referrer"), "no Referer, so a hotlink check on this site does not pass it");
+  assert.deepEqual(
+    await probeImages({ image: "https://x.test/missing.jpg", icon: "https://x.test/tiny.ico" }),
+    { image: "", icon: "https://x.test/tiny.ico" },
+    "an address that errors is dropped; a 16px favicon is kept - it loads, which is all the check is for"
+  );
+  assert.deepEqual(
+    await probeImages({ image: "", icon: "https://x.test/dot.ico" }),
+    { image: "", icon: "" },
+    "an icon under 16px is a dot, not an icon"
+  );
+  assert.deepEqual(
+    await probeImages({ image: "https://x.test/logo.svg?v=2", icon: "https://x.test/logo.svg" }),
+    { image: "https://x.test/logo.svg?v=2", icon: "https://x.test/logo.svg" },
+    "a vector is kept whatever size it declares"
+  );
+  assert.deepEqual(
+    await probeImages({ image: "https://x.test/pixel.gif", icon: "" }),
+    { image: "", icon: "" },
+    "a tracking pixel is not a cover"
+  );
+  assert.deepEqual(
+    await probeImages({ image: "https://x.test/hang.jpg", icon: "https://x.test/icon.png", wait: 20 }),
+    { image: "", icon: "https://x.test/icon.png" },
+    "an image that never settles is dropped after the wait, and does not hold the other back"
+  );
+  assert.deepEqual(await probeImages({}), { image: "", icon: "" }, "nothing to check is nothing kept");
+  delete globalThis.Image;
+
+  // getTabData applies the check, and survives its failing.
+  const page = (extra) => ({ url: "https://example.com/p", title: "P", kind: "link", body: "", truncated: false, ...extra });
+  let probed = [];
+  const withProbe = (probe) => ({
+    scripting: {
+      executeScript: async ({ func, args }) => {
+        if (func === probeImages) { probed.push(args[0]); return probe(args[0]); }
+        return func ? [{ result: page({ image: "https://x.test/cover.jpg", icon: "https://x.test/icon.png" }) }] : [];
+      }
+    }
+  });
+
+  globalThis.browser = withProbe((a) => [{ result: { image: "", icon: a.icon } }]);
+  let got = await getTabData(1);
+  assert.deepEqual([got.image, got.icon], ["", "https://x.test/icon.png"], "what the page could not load is dropped, the rest kept");
+
+  globalThis.browser = withProbe(() => { throw new Error("blocked"); });
+  got = await getTabData(1);
+  assert.deepEqual([got.image, got.icon], ["", ""], "a failed check drops both rather than risking blanks");
+
+  globalThis.browser = withProbe(() => []);
+  got = await getTabData(1);
+  assert.deepEqual([got.image, got.icon], ["", ""], "no answer from the check drops both");
+
+  probed = [];
+  globalThis.browser = { scripting: { executeScript: async ({ func }) => func ? [{ result: page({ image: "", icon: "" }) }] : [] } };
+  globalThis.browser.scripting.executeScript = ((inner) => async (opts) => { if (opts.func === probeImages) probed.push(opts); return inner(opts); })(globalThis.browser.scripting.executeScript);
+  await getTabData(1);
+  assert.equal(probed.length, 0, "a page with no image or icon is not probed");
   delete globalThis.browser;
 }
 
@@ -993,6 +1193,362 @@ assert.ok(wiki.includes("[Python](https://en.wikipedia.org/wiki/Python_%28progra
 
   globalThis.fetch = realFetch;
   delete globalThis.browser;
+}
+
+// 9. The right-click menu: a highlight or an image is clipped to the destination
+// picked in the menu itself - the page chosen in the popup, or a database inside it.
+{
+  const PAGE = "66666666-6666-4666-8666-666666666666";
+  const DB1 = "88888888-8888-4888-8888-888888888888";
+  const DB2 = "99999999-9999-4999-8999-999999999999";
+  const SRC1 = "55555555-5555-4555-8555-555555555555";
+  const FILE = "428542df-8f34-818d-aad3-00b2bb55429a";
+
+  // The key of a plain highlight is what it always was, so history still matches.
+  assert.equal(dedupeKey("https://e.com/a", " A  b "), "https://e.com/a\u0000A b", "a plain highlight's key is unchanged");
+  assert.notEqual(dedupeKey("https://e.com/a", "A", "", DB1), dedupeKey("https://e.com/a", "A"), "the same passage to another destination is its own clip");
+  assert.notEqual(dedupeKey("https://e.com/a", "I", "https://e.com/1.png"), dedupeKey("https://e.com/a", "I", "https://e.com/2.png"), "two images on one page are two clips");
+
+  let r = addHighlight([], { text: "Quote", url: "https://e.com/a", target: { id: DB1, type: "database" } });
+  r = addHighlight(r.list, { text: "Quote", url: "https://e.com/a", target: { id: PAGE, type: "page" } });
+  assert.equal(r.added && r.list.length, 2, "one passage sent to two destinations is kept twice");
+  assert.equal(addHighlight(r.list, { text: "Quote", url: "https://e.com/a", target: { id: PAGE, type: "page" } }).added, false, "and the same one twice to the same place is a repeat");
+  assert.deepEqual(r.list[0].target, { id: PAGE, type: "page" }, "the record remembers where it was clipped to");
+
+  // Images: only addresses Notion can fetch.
+  assert.equal(imageSrc("https://cdn.e.com/p.png?x=1"), "https://cdn.e.com/p.png?x=1");
+  assert.equal(imageSrc("data:image/png;base64,AAAA"), "", "an inline image cannot be clipped");
+  assert.equal(imageSrc("blob:https://e.com/1"), "", "nor a blob");
+  assert.equal(imageSrc("https://e.com/" + "x".repeat(2100)), "", "nor an address Notion would refuse");
+  assert.equal(imageSrc(undefined), "");
+
+  const pic = { text: "Image from e.com", image: "https://cdn.e.com/a_(1).png", url: "https://e.com/a", title: "Post", site: "e.com", created: Date.UTC(2026, 10, 19) };
+  assert.equal(imageBlock(pic), "![](https://cdn.e.com/a_%281%29.png)", "parens in an address are escaped");
+  const picPage = highlightPage(pic);
+  assert.equal(picPage.title, "Image from e.com");
+  assert.ok(picPage.content.startsWith("![](https://cdn.e.com/a_%281%29.png)\n\n— [Post](https://e.com/a)"), "an image's page holds the image, then where it came from");
+  assert.ok(!picPage.content.includes(">"), "and no quote");
+
+  // Notion stores a copy of the image when it can; the block then points at the file.
+  assert.equal(imageBlock({ ...pic, stored: `<image source="file-upload://${FILE}" />` }), `<image source="file-upload://${FILE}" />`, "a stored copy replaces the link");
+  assert.equal(imageFilename("https://cdn.e.com/a/b/Photo%20One.JPG?w=800"), "Photo-One.JPG", "the file's name comes from the end of the path");
+  assert.equal(imageFilename("https://cdn.e.com/a_(1).png"), "a_-1-.png", "characters Notion may not accept in a name are replaced");
+  assert.equal(imageFilename("https://pbs.twimg.com/media/Abc123?format=jpg&name=large"), "Abc123.jpg", "Twitter-style ?format= names the type");
+  assert.equal(imageFilename("https://images.e.com/photo-123?w=800"), "", "an address that does not say its type is not guessed at");
+  assert.equal(imageFilename("https://e.com/pic.avif"), "", "nor one of a type Notion does not take");
+  assert.equal(imageFilename("https://e.com/"), "");
+  assert.equal(imageFilename("not a url"), "");
+  assert.ok(imageFilename(`https://e.com/${"x".repeat(300)}.png`).length <= 100 && imageFilename(`https://e.com/${"x".repeat(300)}.png`).endsWith(".png"), "a long name is shortened without losing its extension");
+  assert.equal(storedImage(JSON.stringify({ status: "uploaded", markdown_source: `file-upload://${FILE}`, suggested_markdown: "..." })), `<image source="file-upload://${FILE}" />`, "the page block is built from the stored file's source");
+  assert.equal(storedImage(JSON.stringify({ status: "pending", markdown_source: `file-upload://${FILE}` })), "", "a file not stored yet is not used");
+  assert.equal(storedImage(JSON.stringify({ status: "uploaded", markdown_source: 'file-upload://x" /><b>' })), "", "a source that is not a file id is not put into markup");
+  assert.equal(storedImage("{}"), "");
+  assert.equal(storedImage("not json"), "");
+
+  // flushPending: one destination's highlights to a batch, and one failing does not hold the rest.
+  const store = {};
+  globalThis.browser = { storage: { local: {
+    get: async (k) => ({ [k]: store[k] }),
+    set: async (o) => Object.assign(store, o)
+  } } };
+  const to = (id) => id ? { id, type: "database" } : undefined;
+  store.highlights = [
+    { key: "d1", synced: null },
+    { key: "a1", synced: null, target: to(DB1) },
+    { key: "b1", synced: null, target: to(DB2) },
+    { key: "a2", synced: null, target: to(DB1) }
+  ];
+  const sent = [];
+  await flushPending(async (batch, target) => { sent.push([target?.id ?? "", batch.map((h) => h.key)]); });
+  assert.deepEqual(sent, [["", ["d1"]], [DB1, ["a1", "a2"]], [DB2, ["b1"]]], "a batch is one destination's, told which it is for");
+  assert.equal(pending(store.highlights).length, 0);
+
+  store.highlights = [
+    { key: "a1", synced: null, target: to(DB1) },
+    { key: "b1", synced: null, target: to(DB2) },
+    { key: "d1", synced: null }
+  ];
+  await assert.rejects(
+    () => flushPending(async (_batch, target) => { if (target?.id === DB1) throw new Error("gone"); }),
+    /gone/,
+    "the failure is reported once the others have been tried"
+  );
+  assert.deepEqual(pending(store.highlights).map((h) => h.key), ["a1"], "only the destination that failed stays queued");
+  delete globalThis.browser;
+
+  // The menu offers the default, the popup's page, and the databases found in it.
+  assert.deepEqual(menuTargets({}), [], "no destination, no entries: the item opens the popup");
+  assert.deepEqual(
+    menuTargets({ parent: PAGE, parentType: "page", parentTitle: "Reading" }),
+    [{ id: PAGE, type: "page", title: "Reading" }],
+    "a page alone is a single plain item"
+  );
+  const full = menuTargets({
+    parent: PAGE, parentType: "page", parentTitle: "Reading",
+    parentChildren: { id: PAGE, items: [{ id: DB1, title: "Quotes", type: "database" }, { id: DB2, title: "Papers", type: "database" }, { id: PAGE, title: "self" }] },
+    destinations: { highlights: { kind: "page", pageId: DB2, name: "Inbox" } }
+  });
+  assert.deepEqual(full.map((t) => [t.id, t.title]), [["", "Inbox"], [PAGE, "Reading"], [DB1, "Quotes"], [DB2, "Papers"]],
+    "Settings' destination first, then the page, then its databases - the page itself not repeated");
+  assert.equal(
+    menuTargets({ parent: PAGE, parentChildren: { id: DB1, items: [{ id: DB2, title: "Old" }] } }).length, 1,
+    "databases found in another page are not this page's"
+  );
+  assert.equal(menuTargets({ parent: PAGE, parentChildren: { id: PAGE, items: Array.from({ length: 40 }, (_, i) => ({ id: `${i}`.padStart(32, "a"), title: "d" })) } }).length, 12, "the menu is capped");
+
+  assert.equal(menuLabel({ title: "Reading", type: "page" }), "Page: Reading");
+  assert.equal(menuLabel({ title: "Quotes", type: "database" }), "Database: Quotes");
+  assert.equal(menuLabel({ title: "Inbox", settings: true }), "Highlights: Inbox");
+  assert.equal(menuLabel({ title: "", type: "" }), "Untitled");
+  assert.equal(menuLabel({ title: "R&D 100% %s", type: "page" }), "Page: R&&D 100%% %%s", "& and %s are doubled so the menu shows them literally");
+  assert.ok(menuLabel({ title: "x".repeat(100), type: "page" }).length < 60, "a long title is shortened");
+
+  assert.deepEqual(parseMenuItemId(menuItemId("hl", DB1)), { kind: "hl", id: DB1 });
+  assert.deepEqual(parseMenuItemId(menuItemId("img")), { kind: "img", id: "" }, "the default is an id with nothing after the colon");
+  assert.equal(parseMenuItemId("hl"), null, "a submenu's parent is not a destination");
+  assert.equal(parseMenuItemId("slipclip-clip"), null);
+
+  // flushHighlights routes each highlight to where it was clipped.
+  const kv = {};
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  useTokenSource(async () => "tok");
+  globalThis.browser = { storage: { local: {
+    get: async (k) => Object.fromEntries([].concat(k).map((x) => [x, kv[x]])),
+    set: async (o) => Object.assign(kv, o)
+  } } };
+  globalThis.fetch = async (_url, init) => {
+    const req = JSON.parse(init.body);
+    if (req.method === "initialize") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), { status: 200, headers: { "Content-Type": "application/json", "Mcp-Session-Id": "s1" } });
+    }
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    calls.push(req.params);
+    const id = req.params.arguments?.id;
+    if (req.params.name === "notion-create-attachment") {
+      const a = req.params.arguments;
+      if (a.source_url.includes("blocked")) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { isError: true, content: [{ text: JSON.stringify({ message: "Could not download the file" }) }] } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (a.source_url.includes("stored")) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { content: [{ text: JSON.stringify({ file_upload_id: FILE, filename: a.filename, status: "uploaded", markdown_source: `file-upload://${FILE}` }) }] } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+    }
+    const text = req.params.name !== "notion-fetch" ? "{}"
+      : id === DB1 ? JSON.stringify({
+          metadata: { type: "database" },
+          text: `<database url="https://app.notion.com/p/${DB1.replace(/-/g, "")}" data-source-url="collection://${SRC1}">Quotes</database>\n`
+            + "<data-source-state>" + JSON.stringify({ schema: { a: { name: "Name", type: "title" } } }) + "</data-source-state>"
+        })
+      : "nothing here";
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { content: [{ text }] } }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  const writes = () => calls.filter((c) => c.name === "notion-create-pages");
+  const hl = (key, extra = {}) => ({ key, canonical: "https://e.com/a", url: "https://e.com/a", title: "Post", site: "e.com", text: `Passage ${key}`, created: Date.UTC(2026, 10, 19), synced: null, ...extra });
+
+  kv.parent = PAGE; kv.parentType = "page";
+  kv.highlights = [
+    hl("def"),
+    hl("pg", { target: { id: PAGE, type: "page" } }),
+    hl("db", { target: { id: DB1, type: "database" } }),
+    hl("img", { text: "Image from e.com", image: "https://cdn.e.com/p.png", target: { id: DB1, type: "database" } })
+  ];
+  assert.equal(await flushHighlights(), 4);
+  const parents = writes().map((c) => c.arguments.parent);
+  assert.deepEqual(parents, [{ page_id: PAGE }, { page_id: PAGE }, { data_source_id: SRC1 }],
+    "the default and a page target each make child pages; a database target makes rows");
+  const rows = writes()[2].arguments.pages;
+  assert.equal(rows[0].properties.Name, "Passage db", "a database row's title is the passage");
+  assert.ok(!("content" in rows[0]), "a text row has no body");
+  assert.equal(rows[1].properties.Name, "Image from e.com");
+  assert.equal(rows[1].content, "![](https://cdn.e.com/p.png)", "an image row holds the image as its body");
+  assert.ok(writes()[1].arguments.pages[0].content.startsWith("> Passage pg"), "a page target gets a quote page");
+  assert.equal(pending(kv.highlights).length, 0);
+
+  // An image clipped to a page is a page holding the image.
+  calls.length = 0;
+  kv.highlights = [hl("img2", { text: "Image from e.com", image: "https://cdn.e.com/q.png", target: { id: PAGE, type: "page" } })];
+  await flushHighlights();
+  assert.ok(writes()[0].arguments.pages[0].content.startsWith("![](https://cdn.e.com/q.png)"), "an image on a page destination is an image block");
+
+  // Notion is asked to keep a copy of each image, and the page points at the copy.
+  const attachments = () => calls.filter((c) => c.name === "notion-create-attachment");
+  calls.length = 0;
+  kv.highlights = [hl("copy", { text: "Image from e.com", image: "https://cdn.e.com/stored/pic.png", target: { id: PAGE, type: "page" } })];
+  await flushHighlights();
+  assert.deepEqual(attachments().map((c) => c.arguments), [{ source_url: "https://cdn.e.com/stored/pic.png", filename: "pic.png" }], "Notion is asked to download the image");
+  assert.ok(writes()[0].arguments.pages[0].content.startsWith(`<image source="file-upload://${FILE}" />`), "and the page holds the copy, not the link");
+  assert.ok(!JSON.stringify(kv.highlights).includes("file-upload"), "the copy's reference is not saved with the highlight");
+
+  calls.length = 0;
+  kv.highlights = [hl("copyrow", { text: "Image from e.com", image: "https://cdn.e.com/stored/pic.png", target: { id: DB1, type: "database" } })];
+  await flushHighlights();
+  assert.equal(writes()[0].arguments.pages[0].content, `<image source="file-upload://${FILE}" />`, "a database row holds the copy as its body");
+
+  // When Notion cannot fetch the image, the page links it instead - the clip still lands.
+  calls.length = 0;
+  kv.highlights = [hl("blocked", { text: "Image from e.com", image: "https://cdn.e.com/blocked/pic.png", target: { id: PAGE, type: "page" } })];
+  assert.equal(await flushHighlights(), 1);
+  assert.equal(attachments().length, 1);
+  assert.ok(writes()[0].arguments.pages[0].content.startsWith("![](https://cdn.e.com/blocked/pic.png)"), "an image Notion cannot download stays a link");
+
+  // An address that does not say its type is not sent for copying at all.
+  calls.length = 0;
+  kv.highlights = [hl("notype", { text: "Image from e.com", image: "https://images.e.com/photo-123?w=800", target: { id: PAGE, type: "page" } })];
+  await flushHighlights();
+  assert.equal(attachments().length, 0, "no type, no copy attempt");
+  assert.ok(writes()[0].arguments.pages[0].content.startsWith("![](https://images.e.com/photo-123?w=800)"));
+
+  // A text highlight asks Notion for nothing extra.
+  calls.length = 0;
+  kv.highlights = [hl("plain", { target: { id: PAGE, type: "page" } })];
+  await flushHighlights();
+  assert.equal(attachments().length, 0);
+
+  // A destination Notion cannot read does not hold up the others, and stays queued.
+  calls.length = 0;
+  kv.highlights = [hl("lost", { target: { id: DB2, type: "" } }), hl("ok", { target: { id: PAGE, type: "page" } })];
+  await assert.rejects(() => flushHighlights(), /Pick a destination again/);
+  assert.deepEqual(pending(kv.highlights).map((h) => h.key), ["lost"], "the readable destination was still sent");
+
+  // A highlight aimed at a destination never trips the "no destination yet" path.
+  calls.length = 0;
+  delete kv.parent; delete kv.parentType;
+  kv.highlights = [hl("t", { target: { id: PAGE, type: "page" } })];
+  assert.equal(await flushHighlights(), 1, "an explicit destination needs no popup choice");
+
+  globalThis.fetch = realFetch;
+  delete globalThis.browser;
+}
+
+// 10. Notion refuses a WHOLE page when an image is not a block of its own - in a
+// link, beside text, in a list item, a heading or a table cell, or right after
+// another line (confirmed against the real API, 2026-11-30). notionImages
+// rewrites a clip's Markdown until every image stands alone.
+{
+  const U = "https://e.com/a.png";
+  const V = "https://e.com/b.png";
+
+  // The rule, as Notion enforces it: outside code, an image is alone on its line
+  // (after any quote marker), with a blank line either side.
+  const violations = (md) => {
+    const bad = [];
+    const lines = md.split("\n");
+    let fence = "";
+    lines.forEach((line, i) => {
+      const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      if (f && (!fence || f[1][0] === fence)) { fence = fence ? "" : f[1][0]; return; }
+      if (fence) return;
+      const text = line.replace(/(`+)[^`]*?\1/g, "");
+      const found = [...text.matchAll(/(?<!\\)!\[(?:\\.|[^\]\\])*\]\([^)]*\)/g)];
+      if (!found.length) return;
+      const body = text.replace(/^\s*(?:>\s?)*/, "");
+      if (found.length > 1 || body.trim() !== found[0][0]) bad.push(`line ${i}: image not alone: ${line}`);
+      const blank = (l) => l === undefined || /^[\s>]*$/.test(l);
+      if (!blank(lines[i - 1]) || !blank(lines[i + 1])) bad.push(`line ${i}: no blank line around: ${line}`);
+    });
+    return bad;
+  };
+  const ok = (md, msg) => assert.deepEqual(violations(notionImages(md)), [], msg ?? md);
+
+  // What is already fine is left alone.
+  assert.equal(notionImages(`Before.\n\n![cap](${U} "t")\n\nAfter.`), `Before.\n\n![cap](${U} "t")\n\nAfter.`, "a standalone image is untouched");
+  assert.equal(notionImages("Nothing to see.\n\n- a list\n- of items"), "Nothing to see.\n\n- a list\n- of items", "text without images is untouched");
+  assert.equal(notionImages(`> ![](${U})\n>\n> quoted`), `> ![](${U})\n>\n> quoted`, "an image alone inside a quote is allowed");
+  assert.equal(notionImages(`\`\`\`\n![](${U}) inline\n\`\`\`\n\nUse \`![](${U})\` for images.`), `\`\`\`\n![](${U}) inline\n\`\`\`\n\nUse \`![](${U})\` for images.`, "code, fenced or inline, is not touched");
+  assert.equal(notionImages(`An escaped \\![x](${U}) is just text.`), `An escaped \\![x](${U}) is just text.`, "an escaped image is text");
+
+  // Each refused shape.
+  assert.equal(notionImages(`[![alt](${U})](https://e.com/page)`), `![alt](${U})`, "a linked image loses the link and keeps the picture");
+  assert.equal(notionImages(`Before ![](${U}) after.`), `Before\n\n![](${U})\n\nafter.`, "an image beside text is split out, in order");
+  assert.equal(notionImages(`![one](${U})\n![two](${V})`), `![one](${U})\n\n![two](${V})`, "adjacent images get a blank line between");
+  assert.equal(notionImages(`Text line\n![](${U})\nNext line`), `Text line\n\n![](${U})\n\nNext line`, "an image right after or before text gets blank lines");
+  assert.equal(notionImages(`- ![](${U})\n- plain`), `![](${U})\n\n- plain`, "an image-only list item becomes the image");
+  assert.equal(notionImages(`- see ![](${U}) here`), `- see\n\n![](${U})\n\nhere`, "a list item keeps its words and sends the image out");
+  assert.equal(notionImages(`## ![](${U}) The heading`), `## The heading\n\n![](${U})`, "a heading keeps its words, the picture follows");
+  assert.equal(notionImages(`[![](${U}) A caption](https://e.com/p)`), `![](${U})\n\nA caption`, "a link holding a picture and words keeps the words");
+  assert.equal(notionImages(`> quoted ![](${U}) text`), `> quoted\n>\n> ![](${U})\n>\n> text`, "inside a quote the pieces stay quoted");
+  assert.equal(notionImages(`![a \\[b\\]](${U} "say \\"hi\\"")`), `![a \\[b\\]](${U} "say \\"hi\\"")`, "alt and title with escapes survive");
+
+  // A link's address can hold escaped parentheses - turndown writes Taxonomy_(biology) as
+  // Taxonomy_\(biology\) - and must not be cut at the first one. (Real Wikipedia output.)
+  const WIKI = "https://en.wikipedia.org/wiki/File:Felis_chaus_-_Print_-_%28White%29_\\(1845\\).jpg";
+  assert.equal(notionImages(`[![](${U})](${WIKI})`), `![](${U})`, "a linked image whose link has escaped parentheses leaves nothing behind");
+  assert.equal(notionImages(`![Mural](${U})\n\n[![](${V})](${WIKI})\n\nA caption.`), `![Mural](${U})\n\n![](${V})\n\nA caption.`);
+  assert.equal(
+    notionImages(`| A | B |\n| --- | --- |\n| [![](${U})](${WIKI}) | x |`),
+    `| A | B |\n| --- | --- |\n| [image](${WIKI}) | x |`,
+    "and in a table the link keeps its whole address"
+  );
+
+  // A table cell becomes a link, not an image.
+  assert.equal(
+    notionImages(`| A | B |\n| --- | --- |\n| ![logo](${U}) | [![](${V})](https://e.com/p) |`),
+    `| A | B |\n| --- | --- |\n| [logo](${U}) | [image](https://e.com/p) |`,
+    "in a table an image is a link to it, and a linked image links where it linked"
+  );
+
+  // Whatever the mix, the result is acceptable, rewriting twice changes nothing, and no text is lost.
+  const bits = [
+    `![](${U})`, `![alt text](${V} "title")`, `[![](${U})](https://e.com/p)`, `[![](${V})](https://e.com/File:A_\\(b\\).jpg)`, `[![x](${U}) cap](https://e.com/Tax_\\(c\\))`, `[![x](${V}) caption](https://e.com/q)`,
+    "plain words", "**bold** and `code ![](" + U + ")`", "- list item", "1. numbered", "## Heading", "> quoted",
+    "| a | b |", "| --- | --- |", `| ![](${U}) | x |`, "```", "~~~", "", "", "", `![](${U}) trailing`, `leading ![](${V})`
+  ];
+  let seed = 7;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  for (let round = 0; round < 400; round++) {
+    const md = Array.from({ length: 1 + rnd(12) }, () => bits[rnd(bits.length)]).join(rnd(3) ? "\n" : "\n\n");
+    const once = notionImages(md);
+    assert.deepEqual(violations(once), [], `fuzz ${round}: ${JSON.stringify(md)} -> ${JSON.stringify(once)}`);
+    assert.equal(notionImages(once), once, `fuzz ${round}: not idempotent for ${JSON.stringify(md)}`);
+    const words = (t) => t.replace(/!\[[^\]]*\]\((?:\\.|[^)\\])*\)|\]\((?:\\.|[^)\\])*\)|[\[\]|>#*`~\-\d.\s]/g, "").length;
+    if (!/^\s*\|/m.test(md) && !/^(`{3}|~{3})/m.test(md)) assert.equal(words(once), words(md), `fuzz ${round}: text lost for ${JSON.stringify(md)}`);
+  }
+
+  // A real clip with a linked thumbnail, an infobox image and inline pictures builds a page Notion accepts.
+  const clipMd = buildMarkdown({
+    url: "https://en.wikipedia.org/wiki/Python", title: "Python", kind: "article", siteName: "Wikipedia", truncated: false,
+    body: `[![](${U})](https://en.wikipedia.org/wiki/File:Python.png)\n\n| Python |  |\n| --- | --- |\n| [![](${V})](https://en.wikipedia.org/wiki/File:Logo.svg) |  |\n\nThe language ![](${U}) is popular.`
+  });
+  assert.deepEqual(violations(clipMd), [], "a clip's finished Markdown never holds an image Notion would refuse");
+  assert.ok(clipMd.includes(`![](${U})`) && clipMd.includes("[image](https://en.wikipedia.org/wiki/File:Logo.svg)"));
+}
+
+// 11. Notion also refuses a whole page for tag-like text in running prose
+// ("<page> is a block tag and cannot be used inline", confirmed against the real
+// API, 2026-11-30). Text outside code has its tags escaped the way Notion's own
+// spec says; code is left alone.
+{
+  assert.equal(
+    escapeTags('Use <div> and <page url="x">here</page> or a < b, x<y.'),
+    'Use \\<div> and \\<page url="x">here\\</page> or a < b, x\\<y.',
+    "a tag in prose is escaped; a bare < is not a tag"
+  );
+  assert.equal(
+    escapeTags("```html\n<div>kept</div>\n```\n\nInline `<b>` is code, <b> is not."),
+    "```html\n<div>kept</div>\n```\n\nInline `<b>` is code, \\<b> is not.",
+    "fenced and inline code are literal already"
+  );
+  assert.equal(escapeTags("done \\<twice> and <!-- c --> and <?php"), "done \\<twice> and \\<!-- c --> and \\<?php", "an escaped tag is not escaped again; comments and instructions are");
+  assert.equal(escapeTags(escapeTags("a <b> c")), escapeTags("a <b> c"), "escaping twice changes nothing");
+  assert.equal(plainText("see <page>x</page> and ![a](https://e.com/i.png)"), "see \\<page>x\\</page> and !\\[a](https://e.com/i.png)", "text of the page's own can be neither a tag nor an image");
+
+  const unescaped = (md) => md.replace(/(`+)[^`]*?\1/g, "").match(/(?<!\\)<(?=[A-Za-z\/!?])/g) || [];
+  const clip = buildMarkdown({
+    url: "https://e.com/a", title: "Using <div> and [brackets]", kind: "article", siteName: "A <b> Site", author: "Ann <ann@e.com>",
+    body: 'Text <span class="x">hi</span> and `<code>` too.\n\n```\n<keep>\n```', truncated: false
+  });
+  assert.deepEqual(unescaped(clip.replace(/```[\s\S]*?```/g, "")), [], "a clip's title, byline and body carry no tag Notion would read");
+  assert.ok(clip.includes("`<code>`") && clip.includes("<keep>"), "and its code is intact");
+  assert.equal(
+    buildMarkdown({ url: "https://e.com/a", title: "T", kind: "article", selection: "see <page>x</page> and ![a](https://e.com/i.png)" }),
+    "[T](https://e.com/a)\n\n> see \\<page>x\\</page> and !\\[a](https://e.com/i.png)",
+    "a selected passage is quoted as words"
+  );
+
+  const page = highlightPage({ text: "a ![x](https://e.com/i.png) <b>b</b>", title: "A <b> title", url: "https://e.com/a", site: "e.com" });
+  assert.ok(page.content.startsWith("> a !\\[x](https://e.com/i.png) \\<b>b\\</b>"), "a highlight's quote is words too");
+  assert.deepEqual(unescaped(page.content), [], "and so is the title in its source line");
 }
 
 console.log("ok");

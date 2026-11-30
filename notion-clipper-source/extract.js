@@ -61,7 +61,7 @@ export function extractPage() {
 
   const page = {
     url: location.href,
-    title: (meta("og:title") || micro("name") || document.title || "").trim(),
+    title: (meta("og:title") || micro("name") || document.title || document.querySelector("h1")?.textContent?.replace(/\s+/g, " ") || "").trim(),
     description: (meta("og:description") || micro("description") || meta("description") || "").trim().slice(0, 1200),
     siteName: meta("og:site_name"),
     author: nameOf(video?.author ?? article?.author) || micro("channelName") || micro("author") || meta("author"),
@@ -74,6 +74,14 @@ export function extractPage() {
     body: "",
     truncated: false
   };
+
+  // A bare image - the browser's own page for a .png or .gif - has no markup to
+  // read: the clip is the image.
+  if (/^image\//i.test(document.contentType || "")) {
+    const src = absolute(location.href);
+    if (src) page.body = `![](${mdHref(src)})`;
+    return page;
+  }
 
   // A highlighted passage is an explicit "just this", and a video page is
   // chrome, comments and recommendations. Neither is worth walking.
@@ -123,30 +131,43 @@ export function extractPage() {
       // unreadable text.
       turndownPluginGfm.gfm(service);
 
-      // turndown-plugin-gfm crashes on empty <table> elements (node.rows[0] is
-      // undefined) and keeps headerless tables as raw HTML <table>...</table>,
-      // which Notion's XML-based Markdown parser can reject. Handle both before
-      // gfm's table rule or keep() runs.
+      // Tables are built from the DOM, not from what turndown made of their
+      // cells. turndown-plugin-gfm converts a table only when its first row is a
+      // heading row - and a <tbody> that follows a <caption> is not "first" to
+      // it, so nearly every Wikipedia table was kept as raw HTML, attributes
+      // and all, which Notion's markup parser can reject. It also crashes on an
+      // empty <table>, and a cell holding a paragraph or a list split its row
+      // across lines. A table that is data becomes a pipe table - the first row
+      // its header, the caption a line above - and one used for layout (tables
+      // nested inside, or a single column) becomes the paragraphs it holds.
       service.addRule("safeTable", {
-        filter: (node) => {
-          if (node.nodeName !== "TABLE") return false;
-          const first = node.rows?.[0];
-          if (!first) return true;
-          const p = first.parentNode;
-          const isHeader = p?.nodeName === "THEAD" || (
-            p?.firstChild === first &&
-            (p.nodeName === "TABLE" || p.nodeName === "TBODY") &&
-            Array.from(first.childNodes || []).every((n) => n.nodeName === "TH")
-          );
-          return !isHeader;
-        },
-        replacement: (content, node) => {
-          if (!node.rows?.length) return "";
-          const lines = content.split("\n").map((l) => l.trim()).filter(Boolean);
-          if (!lines.length) return "";
-          const cols = Math.max(1, (lines[0].match(/\|/g) || []).length - 1);
-          const sep = "| " + Array(cols).fill("---").join(" | ") + " |";
-          return "\n\n" + [lines[0], sep, ...lines.slice(1)].join("\n") + "\n\n";
+        filter: "table",
+        replacement: (_content, node) => {
+          // A clip holds 60,000 characters, which 600 rows already fill: reading a
+          // table of a hundred thousand cells to throw most of it away would only
+          // stall the page.
+          const rows = Array.from(node.rows || []).slice(0, 600);
+          if (!rows.length) return "";
+
+          const cells = (tr) => Array.from(tr.cells || []);
+          const columns = rows.reduce((most, tr) => Math.max(most, cells(tr).reduce((n, c) => n + Math.min(Math.max(parseInt(c.getAttribute("colspan"), 10) || 1, 1), 50), 0)), 0);
+
+          if (columns < 2 || node.querySelector("table")) {
+            const blocks = rows.flatMap((tr) => cells(tr).map((c) => service.turndown(c).trim())).filter(Boolean);
+            return blocks.length ? "\n\n" + blocks.join("\n\n") + "\n\n" : "";
+          }
+
+          const text = (c) => service.turndown(c).replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+          const grid = rows.map((tr) => cells(tr).flatMap((c) => {
+            const span = Math.min(Math.max(parseInt(c.getAttribute("colspan"), 10) || 1, 1), 50);
+            return [text(c), ...Array(span - 1).fill("")];
+          }));
+          if (!grid.some((r) => r.some(Boolean))) return "";
+
+          const line = (r) => "| " + Array.from({ length: columns }, (_, i) => r[i] || "").join(" | ") + " |";
+          const caption = node.caption ? service.turndown(node.caption).replace(/\s+/g, " ").trim() : "";
+          const table = [line(grid[0]), line(Array(columns).fill("---")), ...grid.slice(1).map(line)].join("\n");
+          return "\n\n" + [caption, table].filter(Boolean).join("\n\n") + "\n\n";
         }
       });
 
@@ -166,12 +187,17 @@ export function extractPage() {
           // cannot render one.
           if (!src || src.startsWith("data:")) return "";
 
-          // An unparseable src is not worth losing the whole article over.
-          let url;
-          try { url = new URL(src, location.href).href; } catch { return ""; }
+          // Only an address Notion can load: a src that parses but is not http(s)
+          // ("n:default" does), or is longer than it takes, is not worth the page.
+          const url = absolute(src);
+          if (!url) return "";
 
-          const alt = at("alt").replace(/([\[\]])/g, "\\$1");
-          const title = at("title").replace(/\s+/g, " ").replace(/"/g, '\\"');
+          // Alt text becomes Notion's caption and the title is dropped by it, so
+          // neither is worth more than a sentence or two - cut before escaping, and
+          // never between the halves of a surrogate pair.
+          const brief = (text, n) => { const t = text.slice(0, n); return /[\uD800-\uDBFF]$/.test(t) ? t.slice(0, -1) : t; };
+          const alt = brief(at("alt"), 500).replace(/([\[\]])/g, "\\$1");
+          const title = brief(at("title"), 200).replace(/\s+/g, " ").replace(/"/g, '\\"');
           return `![${alt}](${mdHref(url)}${title ? ` "${title}"` : ""})`;
         }
       });
@@ -182,6 +208,10 @@ export function extractPage() {
       page.truncated = markdown.length > LIMIT;
       let body = page.truncated ? markdown.slice(0, LIMIT) : markdown;
       if (page.truncated) {
+        // Stop at the end of a line when there is one close by, so a link, an
+        // image or a table row is not cut in half.
+        const cut = body.lastIndexOf("\n");
+        if (cut > LIMIT - 2000) body = body.slice(0, cut);
         // Avoid leaving a trailing high surrogate or an unclosed code fence.
         if (/[\uD800-\uDBFF]$/.test(body)) body = body.slice(0, -1);
         if (((body.match(/^```/gm) || []).length % 2) === 1) body += "\n```";
@@ -204,4 +234,34 @@ export function extractPage() {
   }
 
   return page;
+}
+
+// Also runs inside the page, so it too references nothing outside itself.
+// Notion takes a cover or an icon address without loading it: one that is dead,
+// refused, not an image or only a pixel is saved as a blank banner or a blank
+// icon slot, never as an error. So the page is asked to load each address and
+// only one that decodes at a usable size is kept. No Referer is sent, so a
+// hotlink check that trusts this site's own pages does not wave it through.
+// ponytail: this is the browser's view of the image. Notion fetches it from its
+// own servers, so one that only they are refused still slips through, and a page
+// whose CSP forbids the image just loses its cover.
+export function probeImages({ image = "", icon = "", wait = 4000 } = {}) {
+  // A vector scales to whatever it is shown at, so its declared size says nothing.
+  const check = (src, min) => new Promise((resolve) => {
+    if (!src) return resolve("");
+    const vector = /\.svg(?:$|[?#])/i.test(src);
+    const img = new Image();
+    const finish = (ok) => {
+      clearTimeout(timer);
+      img.onload = img.onerror = null;
+      resolve(ok ? src : "");
+    };
+    const timer = setTimeout(() => finish(false), wait);
+    img.referrerPolicy = "no-referrer";
+    img.onload = () => finish(vector || Math.min(img.naturalWidth, img.naturalHeight) >= min);
+    img.onerror = () => finish(false);
+    img.src = src;
+  });
+  return Promise.all([check(image, 100), check(icon, 16)])
+    .then(([cover, symbol]) => ({ image: cover, icon: symbol }));
 }

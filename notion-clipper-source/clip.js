@@ -2,9 +2,9 @@
 // context menu. Everything that shapes a Notion write is pure and covered by
 // test.mjs; the calls that touch the tab, storage or Notion come last.
 
-import { extractPage } from "./extract.js";
+import { extractPage, probeImages } from "./extract.js";
 import { mcpTool, normalizeId } from "./mcp.js";
-import { applyMapping, canonicalUrl, flushPending, highlightPage, matchProperties, parseDataSourceId, parseFetchKind, parseProperties, pending, quoteLines, readHighlights, siteOf } from "./highlights.js";
+import { applyMapping, canonicalUrl, escapeTags, flushPending, highlightPage, imageBlock, imageFilename, matchProperties, notionImages, parseDataSourceId, parseFetchKind, parseProperties, pending, plainText, quoteLines, readHighlights, siteOf, storedImage } from "./highlights.js";
 
 export const CLIPS_KEY = "clipped";
 const CLIPS_CAP = 500;
@@ -32,15 +32,16 @@ export const noteCallout = (note) =>
 export function buildMarkdown(page) {
   const { url, title, description, selection, siteName, author, published, duration, body, truncated, kind, note } = page;
   const safeUrl = String(url || "").replace(/\(/g, "%28").replace(/\)/g, "%29");
-  const link = title ? `[${title.replace(/[[\]]/g, "\\$&")}](${safeUrl})` : url;
-  const facts = [siteName, author, published, formatDuration(duration)].filter(Boolean).join(" · ");
+  const link = title ? `[${plainText(title).replace(/[[\]]/g, "\\$&")}](${safeUrl})` : url;
+  const facts = plainText([siteName, author, published, formatDuration(duration)].filter(Boolean).join(" · "));
 
   // The passage you chose, or an index's blurb plus its links, or the article,
   // or - when there is no body at all - the summary.
   let meat;
-  if (selection) meat = quoteLines(selection);
-  else if (kind === "index") meat = [description, body].filter(Boolean).join("\n\n");
-  else meat = body || description;
+  if (selection) meat = quoteLines(plainText(selection));
+  // Every image is rewritten to stand alone, or Notion refuses the whole page.
+  else if (kind === "index") meat = escapeTags(notionImages([description, body].filter(Boolean).join("\n\n")));
+  else meat = escapeTags(notionImages(body || description));
 
   return [
     link,
@@ -138,6 +139,23 @@ export async function readClips() {
 
 // ---------- calls ----------
 
+// The cover and icon are only kept when the page can load them: Notion never
+// checks, and an address that does not display saves as a blank banner. Any
+// failure of the check drops both - a clip without them beats one with blanks.
+async function keepWhatLoads(target, data) {
+  if (!data.image && !data.icon) return data;
+  try {
+    const [probe] = await browser.scripting.executeScript({
+      target,
+      func: probeImages,
+      args: [{ image: data.image, icon: data.icon }]
+    });
+    return { ...data, image: probe?.result?.image || "", icon: probe?.result?.icon || "" };
+  } catch {
+    return { ...data, image: "", icon: "" };
+  }
+}
+
 export async function getTabData(tabId) {
   const target = { tabId };
 
@@ -151,7 +169,7 @@ export async function getTabData(tabId) {
   } catch { injected = []; }
 
   const data = injected?.[0]?.result;
-  if (data) return data;
+  if (data) return keepWhatLoads(target, data);
 
   // Browser PDF viewers and extension stores block script injection even on
   // normal http(s) URLs. Fall back to a link clip from the tab metadata when
@@ -200,7 +218,7 @@ export function readDestination(id) {
 // the clip landed and, once settled, what the destination turned out to be.
 export async function clipTo(tabId, { parentId, known = "", title = "", note = "", tags = [] }) {
   const tab = await getTabData(tabId);
-  const page = { ...tab, title: (title.trim() || tab.title || "Untitled clip").slice(0, 100), note };
+  const page = { ...tab, title: (title.trim() || tab.title || siteOf(tab.url) || "Untitled clip").slice(0, 100), note };
   let raw = "";
   let kind = known;
 
@@ -270,57 +288,96 @@ export async function clipTo(tabId, { parentId, known = "", title = "", note = "
   return { link, kind };
 }
 
-// Where highlights go: the destination chosen in Settings, if one was ever set
-// there to send them somewhere else, and otherwise the one picked in the popup -
-// so there is nothing to set up. Null when there is neither.
-async function highlightsDestination() {
-  const { destinations, parent, parentType } = await browser.storage.local.get(["destinations", "parent", "parentType"]);
-  const own = destinations?.highlights;
-  if (own?.pageId || own?.dataSourceId) return own;
-
-  const id = normalizeId(parent);
-  if (!id) return null;
-  if (parentType === "page") return { kind: "page", pageId: id };
-
-  // A database, or a destination whose kind was never settled: read it once, the
-  // way a clip does, and match its columns the way the options page would.
+// What a destination takes: a page gets a child page, a database a row whose
+// columns are matched. Null when Notion's answer is neither. A destination whose
+// kind was never settled is read once, the way a clip does.
+async function resolveTarget({ id, type }) {
+  if (type === "page") return { kind: "page", pageId: id };
   const raw = await readDestination(id);
   if (parseFetchKind(raw) === "page") return { kind: "page", pageId: id };
   const dataSourceId = parseDataSourceId(raw);
   return dataSourceId ? { kind: "database", dataSourceId, mapping: matchProperties(parseProperties(raw)) } : null;
 }
 
+// Where a highlight with no destination of its own goes (the shortcut, or a
+// right-click on the default): the destination chosen in Settings, if one was
+// ever set there to send them somewhere else, and otherwise the one picked in
+// the popup - so there is nothing to set up. Null when there is neither.
+async function highlightsDestination() {
+  const { destinations, parent, parentType } = await browser.storage.local.get(["destinations", "parent", "parentType"]);
+  const own = destinations?.highlights;
+  if (own?.pageId || own?.dataSourceId) return own;
+
+  const id = normalizeId(parent);
+  return id ? resolveTarget({ id, type: parentType }) : null;
+}
+
+// Notion is asked to download each image and keep it as a file, so the page does
+// not depend on the original address staying up, public and unexpired. It
+// fetches the address itself - no cookies, no redirects, a size limit - so some
+// cannot be copied; those keep linking the original, as does anything whose
+// type the address does not tell. The copy is made here, while sending, and
+// is not saved: a stored reference expires within the hour.
+async function withStoredImages(batch) {
+  const out = [];
+  for (const h of batch) {
+    let stored = "";
+    const filename = h.image ? imageFilename(h.image) : "";
+    if (filename) {
+      try { stored = storedImage(await mcpTool("notion-create-attachment", { source_url: h.image, filename })); }
+      catch { /* Notion could not fetch it; the link stands in */ }
+    }
+    out.push(stored ? { ...h, stored } : h);
+  }
+  return out;
+}
+
 // Sends every waiting highlight to Notion, each as a new page - a child page of a
-// page destination, a row of a database. The worker calls it right after a
-// capture, which is what makes a right-click a clip; the popup calls it to retry.
-// The storage choreography lives in highlights.js either way - flushPending takes
-// the writer, so only the call inside it changes. Returns how many were sent.
+// page destination, a row of a database - at the destination it was clipped to,
+// or the default one. The worker calls it right after a capture, which is what
+// makes a right-click a clip; the popup calls it to retry. The storage
+// choreography lives in highlights.js either way - flushPending takes the
+// writer, so only the call inside it changes. Returns how many were sent.
 export async function flushHighlights() {
   if (!pending(await readHighlights()).length) return 0;
 
-  const dest = await highlightsDestination();
-  // `code` lets the worker tell "nowhere to send it yet" from a failed send.
-  if (!dest) throw Object.assign(new Error("No destination yet. Pick one in the popup."), { code: "no-destination" });
+  // Read once per flush, however many batches share a destination.
+  const known = new Map();
+  const destinationFor = (target) => {
+    const key = target?.id || "";
+    if (!known.has(key)) known.set(key, target?.id ? resolveTarget(target) : highlightsDestination());
+    return known.get(key);
+  };
 
-  // A config stored before pages were allowed carries no kind, and could only
-  // ever have been a database.
-  if ((dest.kind ?? "database") === "page") {
-    return flushPending((batch) => mcpTool("notion-create-pages", {
-      parent: { page_id: dest.pageId },
-      pages: batch.map((h) => {
-        const { title, content } = highlightPage(h);
-        return { properties: { title }, content };
-      }),
-      // allow_async defaults true, which answers with a task rather than a
-      // result - and the batch is only stamped once this returns.
+  return flushPending(async (batch, target) => {
+    const dest = await destinationFor(target);
+    if (!dest) {
+      if (target?.id) throw new Error("Notion did not return that page or database. Pick a destination again in the popup.");
+      // `code` lets the worker tell "nowhere to send it yet" from a failed send.
+      throw Object.assign(new Error("No destination yet. Pick one in the popup."), { code: "no-destination" });
+    }
+
+    // A config stored before pages were allowed carries no kind, and could only
+    // ever have been a database.
+    if ((dest.kind ?? "database") === "page") {
+      return mcpTool("notion-create-pages", {
+        parent: { page_id: dest.pageId },
+        pages: (await withStoredImages(batch)).map((h) => {
+          const { title, content } = highlightPage(h);
+          return { properties: { title }, content };
+        }),
+        // allow_async defaults true, which answers with a task rather than a
+        // result - and the batch is only stamped once this returns.
+        allow_async: false
+      });
+    }
+
+    if (!dest.mapping?.text?.name) throw new Error("No passage column mapped. Fix it under Send highlights elsewhere.");
+    return mcpTool("notion-create-pages", {
+      parent: { data_source_id: dest.dataSourceId },
+      // An image has nowhere to go among the columns, so it is the row's content.
+      pages: (await withStoredImages(batch)).map((h) => ({ properties: applyMapping(h, dest.mapping), ...(h.image && { content: imageBlock(h) }) })),
       allow_async: false
-    }));
-  }
-
-  if (!dest.mapping?.text?.name) throw new Error("No passage column mapped. Fix it under Send highlights elsewhere.");
-  return flushPending((batch) => mcpTool("notion-create-pages", {
-    parent: { data_source_id: dest.dataSourceId },
-    pages: batch.map((h) => ({ properties: applyMapping(h, dest.mapping) })),
-    allow_async: false
-  }));
+    });
+  });
 }

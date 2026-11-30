@@ -5,7 +5,7 @@
 <h1 align="center">SlipClip for Notion</h1>
 
 <p align="center">
-  Clip the article, not the furniture. A Firefox extension that extracts the readable part of a page and files it into Notion as Markdown.
+  Clip the article, not the furniture. A free, open-source Firefox and Chrome extension that extracts the readable part of a page and files it into Notion as Markdown.
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://slipclip.todorx.dev">Website</a> ·
   <a href="https://addons.mozilla.org/en-US/firefox/addon/slipclip-for-notion/">Install on Firefox</a> ·
-  <a href="notion-clipper-source/">Extension</a> ·
+  <a href="notion-clipper-source/">Source</a> ·
   <a href="notion-clipper-site/privacy.html">Privacy</a> ·
   <a href="#quick-start">Quick start</a>
 </p>
@@ -30,10 +30,10 @@
 - Smart extraction: articles, YouTube/video pages, index/listing pages, or plain links — picked from JSON-LD / `og:type`.
 - Sign in with Notion, nothing to paste — OAuth 2.1 + PKCE via Notion's hosted MCP server, no backend or secret.
 - Every clip is a new page inside the page you pick, or a new row in a database; inline databases discovered automatically.
-- Database rows come filled in: URL, tags, and author / site / published date / note when the database has columns named for them. Pages get the site's preview image as cover and its icon.
+- Database rows come filled in: URL, tags, and author / site / published date / note when the database has columns named for them. Pages get the site's preview image as cover and its icon, when the page can load them.
 - Notes, pinned destinations, an "Already clipped" warning with a link to the earlier page, and an **Open in Notion** link after every clip.
 - Quick clip: `Alt+Shift+C` or **Clip page to Notion** in the context menu clips straight to the last destination.
-- Highlights: select text, right-click, **Clip highlight to Notion** (or `Alt+Shift+H`) — it goes straight into Notion as a new page, in the same destination you clip to.
+- Highlights: select text, right-click, **Clip highlight to Notion** (or `Alt+Shift+H`) — it goes straight into Notion as a new page. The right-click menu lets you pick where: the page chosen in the popup, or a database inside it. Right-click an image for **Clip image to Notion**, with the same choice — Notion stores a copy of the image, so it stays if the site drops it.
 - No build step, no dependencies. Just load `manifest.json`.
 
 ## Quick start
@@ -52,7 +52,7 @@ A database destination is read once when you pick it, so the popup can offer its
 
 **Quick clip** (`Alt+Shift+C`, or **Clip page to Notion** in the context menu) skips the popup and clips to the destination you last picked in it — no note, tags or custom title. The badge shows `…`, then `✓` or `!`; a failure is explained the next time you open the popup. With no destination yet, it opens the popup instead.
 
-**Highlights** are for the passage, not the page. Select text and right-click → **Clip highlight to Notion** (the item only appears when text is selected), or press `Alt+Shift+H`. It is sent to Notion straight away; the badge shows `…`, then `✓` or `!`. Every highlight is a new page, the way a clip is: inside the page you picked in the popup, or a row if that is a database. To send highlights somewhere else, use **Send highlights elsewhere**, the link at the bottom of the popup (or let it create a database for you). With no destination picked yet, the right-click opens the popup, and the highlight goes out the moment you pick one. If a send fails, the highlight waits, the badge keeps its count, and the popup retries when you open it. The same passage saved twice, or from two URLs of one article, is one highlight. Context menu and shortcut are desktop-only; Firefox for Android has neither API.
+**Highlights** are for the passage, not the page. Select text and right-click → **Clip highlight to Notion** (the item only appears when text is selected), or press `Alt+Shift+H`. It is sent to Notion straight away; the badge shows `…`, then `✓` or `!`. Every highlight is a new page, the way a clip is: inside the page you picked in the popup, or a row if that is a database. When that page holds databases, the right-click item opens a menu listing the page and each database, so one right-click chooses where this highlight goes (the popup lists a page's databases when it opens, so open it once after picking a page). The same menu is on an image — **Clip image to Notion** — and the image becomes a page, or a row, holding it; Notion is asked to download a copy of the image and keep it as a file, so it stays even if the site later takes it down; an image Notion cannot fetch (blocked, behind a login, a redirect, over its size limit, or an address that does not say its type) is linked instead and can show blank if the site drops it. To send highlights somewhere else, use **Send highlights elsewhere**, the link at the bottom of the popup (or let it create a database for you). With no destination picked yet, the right-click opens the popup, and the highlight goes out the moment you pick one. If a send fails, the highlight waits, the badge keeps its count, and the popup retries when you open it. The same passage saved twice, or from two URLs of one article, is one highlight. Context menu and shortcut are desktop-only; Firefox for Android has neither API.
 
 
 A text selection outranks everything: highlight something and the clip is that quote alone. Article bodies cap at 60,000 characters and are marked when truncated.
@@ -120,6 +120,6 @@ Tokens live in `storage.local` (~8h access, ~180d refresh, rotated on use). The 
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+SlipClip is free and open source under the MIT license — see [LICENSE](LICENSE). The code is all in this repository: read it, fork it, send a pull request. There is no server, so nothing runs that is not here.
 
 Not affiliated with Notion Labs, Inc.
