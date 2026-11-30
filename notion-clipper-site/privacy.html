@@ -68,10 +68,10 @@
   <article class="doc">
     <div class="eyebrow">Privacy</div>
     <h1>Privacy Policy</h1>
-    <p class="updated">EFFECTIVE 19 NOVEMBER 2026 · VERSION 1.5.2</p>
+    <p class="updated">EFFECTIVE 30 NOVEMBER 2026 · VERSION 1.6.0</p>
 
     <p>
-      SlipClip for Notion is a Firefox and Chrome extension that copies web pages into your own Notion
+      SlipClip for Notion is a free, open-source (MIT) Firefox and Chrome extension that copies web pages into your own Notion
       workspace. It has no server, no account and no analytics. This policy covers both the
       extension and this website, and describes the software as published at
       <a href="https://github.com/todorx/slipclip">github.com/todorx/slipclip</a>, where the
@@ -103,7 +103,10 @@
       <li>An error message from the most recent failed sign-in, and from the most recent failed
         clip made with the keyboard shortcut or the right-click menu, so it can be shown to
         you.</li>
-      <li>Highlights you have clipped &mdash; the passage itself, the page's address and title,
+      <li>The databases the popup found inside the page you picked &mdash; their Notion id and
+        title &mdash; so the right-click menu can offer them.</li>
+      <li>Highlights you have clipped &mdash; the passage itself (or, for an image, its
+        address), the page or database you chose for it, the page's address and title,
         the site it came from, and when you saved it. One is held here while it is being sent
         to Notion, or until a failed send can be retried; afterwards the newest 500 are kept so
         the same passage is not saved twice.</li>
@@ -118,14 +121,14 @@
 
     <h2>What is sent to Notion</h2>
     <p>
-      Notion Labs, Inc. is the only third party the extension communicates with, at
+      Notion Labs, Inc. is the only third party the extension sends anything to, at
       <code>mcp.notion.com</code>, authorised by the token you granted. It receives:
     </p>
     <ul>
       <li><strong>When you press Clip, or use the clip shortcut or right-click menu:</strong>
         the page's address and title, its metadata (site name, author, publication date,
         duration where present), the addresses of its preview image and icon, your highlighted
-        text if any, the note and tags you added if any, and — for pages detected as articles —
+        text if any, the address of an image you clipped with the right-click menu (Notion then downloads the image from that address and stores a copy in your workspace), the note and tags you added if any, and — for pages detected as articles —
         the extracted article text. This is the content of the clip; it becomes a page in your
         workspace. When the destination is a database, a request for that database first, so
         those details can go in its matching columns &mdash; and, if you typed a tag the
@@ -134,11 +137,13 @@
         destinations.</li>
       <li><strong>When you select a destination page:</strong> a request for that page, so its
         inline databases can be listed.</li>
-      <li><strong>When you clip a highlight, with the right-click menu or its shortcut:</strong>
-        the highlight and the details listed above, written as a new page inside the page you
-        picked, or as a row in the database you picked &mdash; the same destination as your clips,
-        unless you chose another for highlights. For a database, a request for it comes first, so
-        its columns can be matched. If an earlier send failed, whatever
+      <li><strong>When you clip a highlight or an image, with the right-click menu or the
+        highlight shortcut:</strong>
+        the highlight (or the image's address) and the details listed above, written as a new
+        page inside a page, or as a row in a database &mdash; the one you chose in the
+        right-click menu (the page picked in the popup, or a database inside it), or, with the
+        shortcut, the same destination as your clips unless you chose another for highlights in
+        Settings. For a database, a request for it comes first, so its columns can be matched. If an earlier send failed, whatever
         is still waiting goes with it, or when you next open the popup. Nothing is sent while
         you are only reading.</li>
       <li><strong>When you set up the highlights destination:</strong> a request for that page
@@ -155,11 +160,16 @@
     <ul>
       <li><code>activeTab</code> and <code>scripting</code> — to read the page you are
         clipping, at the moment you click Clip or press the shortcut, in the tab you are looking
-        at. No other tab is accessed and nothing runs in the background.</li>
+        at. No other tab is accessed and nothing runs in the background. When you clip, it also
+        asks that page to load its own preview image and icon once, without a referrer, to check
+        they display before they become the new page's cover and icon. That request goes from
+        your browser to whichever server holds those images &mdash; usually the site you are
+        on &mdash; and carries nothing of yours.</li>
       <li><code>storage</code> — to keep the items listed above.</li>
       <li><code>identity</code> — to run Notion's sign-in flow and receive the result.</li>
-      <li><code>contextMenus</code> — to add "Clip page to Notion" and "Clip highlight to Notion"
-        to the right-click menu.</li>
+      <li><code>contextMenus</code> — to add "Clip page to Notion", "Clip highlight to Notion" and
+        "Clip image to Notion" to the right-click menu, the last two listing the destinations
+        stored above so you can choose one.</li>
       <li><code>declarativeNetRequest</code> — used for exactly one rule: removing the browser
         <code>Origin</code> header from requests to <code>mcp.notion.com</code>, which that
         endpoint rejects. No request is inspected, recorded or redirected, and the rule applies
@@ -203,7 +213,7 @@
   </article>
 
   <footer class="colophon">
-    <span>SlipClip for Notion · v1.5.2 · by <a href="https://todorx.dev/">Todor Todorovski</a> · Not affiliated with Notion Labs, Inc.</span>
+    <span>SlipClip for Notion · v1.6.0 · by <a href="https://todorx.dev/">Todor Todorovski</a> · Not affiliated with Notion Labs, Inc.</span>
     <nav class="colophon-nav">
       <a href="index.html">Home</a>
       <a href="https://github.com/todorx/slipclip">GitHub</a>

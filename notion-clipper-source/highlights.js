@@ -34,16 +34,30 @@ export function siteOf(url) {
   try { return new URL(url).hostname.replace(/^www\./i, "").toLowerCase(); } catch { return ""; }
 }
 
-// A passage is identified by where it came from and what it says.
-export function dedupeKey(url, text) {
-  return `${canonicalUrl(url)}\u0000${String(text ?? "").replace(/\s+/g, " ").trim()}`;
+// A passage is identified by where it came from and what it says. An image is
+// told apart by its address, and the same passage sent to another destination is
+// a clip of its own - both parts are added only when present, so the key of a
+// plain highlight stays what it always was and still matches the sent history.
+export function dedupeKey(url, text, image = "", target = "") {
+  return `${canonicalUrl(url)}\u0000${String(text ?? "").replace(/\s+/g, " ").trim()}`
+    + (image ? `\u0000image:${image}` : "")
+    + (target ? `\u0000to:${target}` : "");
+}
+
+// Notion fetches an image block's address itself, so only a plain web address
+// of a size it accepts can be clipped: a data: or blob: image lives in the page.
+export function imageSrc(raw) {
+  try {
+    const u = new URL(raw);
+    return /^https?:$/.test(u.protocol) && u.href.length <= TEXT_LIMIT ? u.href : "";
+  } catch { return ""; }
 }
 
 // Newest first. A duplicate is rejected rather than replaced, so re-highlighting
 // something never resets its synced state or its position.
 export function addHighlight(list, record) {
   const text = String(record.text ?? "").replace(/\s+/g, " ").trim();
-  const key = dedupeKey(record.url, text);
+  const key = dedupeKey(record.url, text, record.image, record.target?.id);
   if (list.some((h) => h.key === key)) return { list, added: false };
   return {
     list: [{
@@ -131,7 +145,9 @@ export function parseProperties(raw) {
     try {
       return Object.values(JSON.parse(state[1]).schema || {}).map((p) => ({
         name: p.name,
-        type: String(p.type).toUpperCase(),
+        // Notion's own word for a rich-text column is `text`; the typed CREATE
+        // TABLE below says RICH_TEXT, and every rule here is written in that.
+        type: p.type === "text" ? "RICH_TEXT" : String(p.type).toUpperCase(),
         ...(Array.isArray(p.options) && {
           options: p.options.filter((o) => o?.name).map((o) => ({ name: o.name, color: o.color || "default" }))
         })
@@ -161,21 +177,157 @@ export function parseFetchKind(raw) {
   return m ? m[1] : null;
 }
 
+// ---------- images in a clip's Markdown ----------
+
+// Notion's Markdown parser takes an image only as a block of its own - at the
+// top level or inside a quote, with a blank line either side. An image in a link,
+// beside text, in a list item, a heading or a table cell, or on the line
+// after another, is refused, and it refuses the WHOLE page: "Inline image
+// Markdown is not supported in rich text". Real pages are full of them
+// (Wikipedia's thumbnails and infobox, a gallery of linked pictures, a logo in a
+// heading), so a clip's Markdown is rewritten until every image stands alone.
+// A link destination may hold escaped characters: turndown writes the parentheses
+// of Taxonomy_(biology) as \( and \), which a bare [^)] would stop at.
+const ALT = String.raw`(?:\\.|[^\]\\]){0,1000}`;
+const DEST = String.raw`(?:\\.|[^)\s\\])`;
+const TITLE = String.raw`(?:\s+"(?:\\.|[^"\\]){0,500}")?`;
+// The quantifiers are bounded - 2000 is Notion's own limit on an address - so a
+// page full of unclosed "![" cannot make the search quadratic in the page.
+const IMG_SRC = String.raw`!\[${ALT}\]\(\s*${DEST}{1,2000}${TITLE}\s*\)`;
+const IMAGE = new RegExp(String.raw`(?<!\\)!\[(${ALT})\]\(\s*(${DEST}{1,2000})(?:\s+"((?:\\.|[^"\\]){0,500})")?\s*\)`, "g");
+const LINK_WITH_IMAGE = new RegExp(String.raw`\[((?:${IMG_SRC}|\\.|[^\[\]\\]){0,5000})\]\(\s*(${DEST}{0,2000})${TITLE}\s*\)`, "g");
+
+export function notionImages(markdown) {
+  const out = [];
+  let fence = "";
+  let owed = null; // the blank line owed after an image, once the next line shows up
+  const isBlank = (l) => /^[\s>]*$/.test(l);
+
+  for (const line of String(markdown ?? "").split("\n")) {
+    const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (f && (!fence || f[1][0] === fence)) fence = fence ? "" : f[1][0];
+    if (owed !== null) { if (!isBlank(line)) out.push(owed); owed = null; }
+    if (f || fence || !line.includes("![")) { out.push(line); continue; }
+
+    // Inline code is text: an image written inside backticks is not one.
+    const codes = [];
+    const masked = line.replace(/(`+)[^`]*?\1/g, (m) => { codes.push(m); return `\u0000${codes.length - 1}\u0000`; });
+    const unmask = (t) => t.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[i]);
+    if (!masked.includes("![")) { out.push(line); continue; }
+
+    // A table row cannot hold an image: it becomes a link to it.
+    if (/^\s*\|/.test(masked)) {
+      out.push(unmask(masked
+        .replace(LINK_WITH_IMAGE, (m, text, href) => {
+          if (!text.includes("![")) return m;
+          const label = text.replace(IMAGE, (_, alt) => alt).replace(/\s+/g, " ").trim() || "image";
+          return `[${label}](${href})`;
+        })
+        .replace(IMAGE, (_, alt, src) => `[${alt.trim() || "image"}](${src})`)));
+      continue;
+    }
+
+    // A link around a picture cannot be kept: Notion's image block carries none.
+    const [, quote = "", lead = "", rest] = /^(\s*(?:>\s?)*)((?:[-*+]|\d+[.)])\s+|#{1,6}\s+)?([\s\S]*)$/.exec(masked);
+    const plain = rest.replace(LINK_WITH_IMAGE, (m, text) => (text.includes("![") ? text : m));
+
+    const pieces = [];
+    let last = 0;
+    const text = (t) => { t = t.trim(); if (t) pieces.push({ text: unmask(t) }); };
+    for (const m of plain.matchAll(IMAGE)) {
+      text(plain.slice(last, m.index));
+      pieces.push({ image: unmask(`![${m[1]}](${m[2]}${m[3] ? ` "${m[3]}"` : ""})`) });
+      last = m.index + m[0].length;
+    }
+    text(plain.slice(last));
+
+    // A heading keeps its words and sends the pictures after it.
+    if (/^#/.test(lead)) pieces.sort((a, b) => !!a.image - !!b.image);
+
+    const sep = quote.trimEnd();
+    if (out.length && !isBlank(out.at(-1))) out.push(sep);
+    pieces.forEach((piece, i) => {
+      if (i) out.push(sep);
+      out.push(quote + (piece.text !== undefined && i === 0 ? lead : "") + (piece.text ?? piece.image));
+    });
+    owed = sep;
+  }
+  return out.join("\n");
+}
+
+// ---------- tag-like text ----------
+
+// Notion reads <tag> in running text as markup, and refuses the whole page for a
+// tag it cannot use there ("<page> is a block tag and cannot be used inline") -
+// so a page that mentions <div> or <page> outside code, in a title or in a
+// quoted passage, could not be clipped at all. Notion's own rule is to escape a
+// literal tag as \<tag>. Code, fenced or inline, is already literal.
+export function escapeTags(markdown) {
+  let fence = "";
+  return String(markdown ?? "").split("\n").map((line) => {
+    const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (f && (!fence || f[1][0] === fence)) { fence = fence ? "" : f[1][0]; return line; }
+    if (fence || !line.includes("<")) return line;
+    const codes = [];
+    return line
+      .replace(/(`+)[^`]*?\1/g, (m) => { codes.push(m); return `\u0000${codes.length - 1}\u0000`; })
+      .replace(/(?<!\\)<(?=[A-Za-z\/!?])/g, "\\<")
+      .replace(/\u0000(\d+)\u0000/g, (_, i) => codes[i]);
+  }).join("\n");
+}
+
+// Text of the page's own - a title, a byline, a passage you selected - which is
+// words, not Markdown: nothing in it may be read as a tag or as an image.
+export const plainText = (text) => escapeTags(text).replace(/(?<!\\)!\[/g, "!\\[");
+
+// A clipped image is an image block. Once Notion has stored a copy (`stored`, set
+// only while sending, never saved) the block points at that file; otherwise it
+// links the original address, which Notion's markup writes as ![](address).
+export const imageBlock = (h) =>
+  h.stored || (h.image ? `![](${String(h.image).replace(/\(/g, "%28").replace(/\)/g, "%29")})` : "");
+
+// Notion names the file it stores and rejects a name whose extension is not an
+// image type it knows, so the name comes from the address: the end of its path,
+// or Twitter-style ?format=jpg when the path has no extension. Empty when the
+// address does not say - an image whose type cannot be told stays a link, since
+// guessing a type risks a file stored as the wrong kind.
+const STORED_IMAGE = /\.(png|jpe?g|gif|webp|svg|heic|tiff?)$/i;
+export function imageFilename(address) {
+  try {
+    const u = new URL(address);
+    const last = decodeURIComponent(u.pathname.split("/").pop() || "").replace(/[^\w.-]+/g, "-").replace(/^[-.]+|-+$/g, "");
+    const clip = (name) => (name.length > 100 ? name.slice(name.length - 100) : name);
+    if (STORED_IMAGE.test(last)) return clip(last);
+    const format = u.searchParams.get("format") || "";
+    return /^(png|jpe?g|gif|webp)$/i.test(format) && last ? clip(`${last}.${format.toLowerCase()}`) : "";
+  } catch { return ""; }
+}
+
+// notion-create-attachment answers with the file it stored; the page then points
+// at it as file-upload://<id>. Anything else means the copy was not made.
+export function storedImage(raw) {
+  try {
+    const { status, markdown_source: source } = JSON.parse(raw);
+    return status === "uploaded" && /^file-upload:\/\/[0-9a-f-]{36}$/i.test(source) ? `<image source="${source}" />` : "";
+  } catch { return ""; }
+}
+
 // A highlight is a page of its own, the way a clip is: the passage, shortened to
 // a line, is the title, and the page holds the whole quote and where it came from.
+// An image's page holds the image instead of a quote; its text is only a label.
 export function highlightPage(h) {
   const text = String(h.text ?? "");
   const flat = text.replace(/\s+/g, " ").trim();
   const title = flat.length > 80 ? flat.slice(0, 79).trimEnd() + "…" : flat;
 
-  // Notion's markup reads a bare < as the start of a tag.
-  const quote = quoteLines((h.truncated ? text + "…" : text).replace(/</g, "\\<"));
+  // Notion's markup reads a bare < as the start of a tag, and a ![ as an image.
+  const quote = h.image ? imageBlock(h) : quoteLines((h.truncated ? text + "…" : text).replace(/</g, "\\<").replace(/!\[/g, "!\\["));
   const label = String(h.title || h.site || h.canonical || h.url || "").replace(/[[\]]/g, "\\$&");
   const href = String(h.url || "").replace(/\(/g, "%28").replace(/\)/g, "%29");
   const link = href ? `[${label || href}](${href})` : label;
-  const source = [link, h.site, h.author, h.created && day(h.created)].filter(Boolean).join(" · ");
+  const source = escapeTags([link, h.site, h.author, h.created && day(h.created)].filter(Boolean).join(" · "));
 
-  return { title: title || "Highlight", content: [quote, source && `— ${source}`].filter(Boolean).join("\n\n") };
+  return { title: title || (h.image ? "Image" : "Highlight"), content: [quote, source && `— ${source}`].filter(Boolean).join("\n\n") };
 }
 
 export function parseDataSourceId(raw) {
@@ -226,6 +378,10 @@ export async function writeHighlights(list) {
 // The flush's whole storage story, kept here so it can be tested without a
 // network: read, send, then stamp - against a FRESH read, because a capture
 // that lands mid-request must not be erased by the stale copy we started with.
+// A highlight carries the destination it was clipped to (`target`), so a batch is
+// always one destination's, and `createPages(batch, target)` is told which. One
+// destination failing leaves its highlights queued and does not hold the others
+// back; the first failure is thrown once the rest have been tried.
 // ponytail: at-least-once. A worker killed after Notion commits but before the
 // stamp re-sends that batch on the next send; the window is about a second and
 // the failure mode is a visible duplicate row.
@@ -233,16 +389,73 @@ export async function flushPending(createPages, { chunkSize = 50 } = {}) {
   const todo = pending(await readHighlights());
   if (!todo.length) return 0;
 
-  let sent = 0;
-  for (let i = 0; i < todo.length; i += chunkSize) {
-    const batch = todo.slice(i, i + chunkSize);
-    await createPages(batch);
-
-    const stamped = Date.now();
-    const done = new Set(batch.map((h) => h.key));
-    const fresh = await readHighlights();
-    await writeHighlights(prune(fresh.map((h) => (done.has(h.key) ? { ...h, synced: stamped } : h))));
-    sent += batch.length;
+  const byTarget = new Map();
+  for (const h of todo) {
+    const id = h.target?.id || "";
+    if (!byTarget.has(id)) byTarget.set(id, []);
+    byTarget.get(id).push(h);
   }
+
+  let sent = 0;
+  let failure = null;
+  for (const group of byTarget.values()) {
+    try {
+      for (let i = 0; i < group.length; i += chunkSize) {
+        const batch = group.slice(i, i + chunkSize);
+        await createPages(batch, group[0].target);
+
+        const stamped = Date.now();
+        const done = new Set(batch.map((h) => h.key));
+        const fresh = await readHighlights();
+        await writeHighlights(prune(fresh.map((h) => (done.has(h.key) ? { ...h, synced: stamped } : h))));
+        sent += batch.length;
+      }
+    } catch (e) { failure ??= e; }
+  }
+  if (failure) throw failure;
   return sent;
+}
+
+// ---------- the right-click menu ----------
+
+// Where a right-click can send a highlight or an image: what Settings set for
+// highlights (id "", which the flush resolves on its own), the page or database
+// picked in the popup, and the databases the popup found inside that page. A
+// browser builds a menu before it is opened, so this is worked out whenever
+// the choice changes, not at the click.
+const MENU_CAP = 12;
+export function menuTargets(stored = {}) {
+  const out = [];
+  const own = stored.destinations?.highlights;
+  if (own?.pageId || own?.dataSourceId) {
+    out.push({ id: "", type: own.kind ?? "database", title: own.name || "", settings: true });
+  }
+
+  const id = normalizeId(stored.parent);
+  if (id) {
+    out.push({ id, type: stored.parentType || "", title: stored.parentTitle || "" });
+    // Children found for another page are not this page's.
+    const found = stored.parentChildren?.id === id ? stored.parentChildren.items : [];
+    for (const k of Array.isArray(found) ? found : []) {
+      if (k?.id && k.id !== id && !out.some((t) => t.id === k.id)) out.push({ id: k.id, type: "database", title: k.title || "" });
+    }
+  }
+  return out.slice(0, MENU_CAP);
+}
+
+// A menu title: `&` marks an access key and `%s` stands for the selection, so
+// both are doubled to be read literally.
+export function menuLabel({ title, type, settings }) {
+  const name = String(title || "").trim() || "Untitled";
+  const short = name.length > 40 ? name.slice(0, 39).trimEnd() + "…" : name;
+  const kind = settings ? "Highlights" : type === "page" ? "Page" : /^(database|data_source)$/.test(type) ? "Database" : "";
+  return (kind ? `${kind}: ${short}` : short).replace(/[&%]/g, "$&$&");
+}
+
+// Menu item ids carry what the click should do: "hl:<destination>" or
+// "img:<destination>", with nothing after the colon for the default.
+export const menuItemId = (kind, id = "") => `${kind}:${id}`;
+export function parseMenuItemId(raw) {
+  const m = /^(hl|img):(.*)$/.exec(String(raw ?? ""));
+  return m ? { kind: m[1], id: m[2] } : null;
 }
