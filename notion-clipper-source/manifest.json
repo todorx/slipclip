@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SlipClip for Notion",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Clip an article, video or link into Notion. Sign in with Notion, nothing to paste.",
   "permissions": [
     "activeTab",
@@ -13,7 +13,7 @@
   ],
   "host_permissions": [
     "https://mcp.notion.com/*",
-    "https://slipclip.todorx.dev/*"
+    "https://slipclip.todorx.dev/oauth-callback/*"
   ],
   "declarative_net_request": {
     "rule_resources": [

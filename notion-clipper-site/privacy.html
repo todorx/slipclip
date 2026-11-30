@@ -68,7 +68,7 @@
   <article class="doc">
     <div class="eyebrow">Privacy</div>
     <h1>Privacy Policy</h1>
-    <p class="updated">EFFECTIVE 30 NOVEMBER 2026 · VERSION 1.6.0</p>
+    <p class="updated">EFFECTIVE 30 NOVEMBER 2026 · VERSION 1.6.1</p>
 
     <p>
       SlipClip for Notion is a free, open-source (MIT) Firefox and Chrome extension that copies web pages into your own Notion
@@ -175,9 +175,10 @@
         endpoint rejects. No request is inspected, recorded or redirected, and the rule applies
         to no other address.</li>
       <li>Host access to <code>https://mcp.notion.com/*</code> and
-        <code>https://slipclip.todorx.dev/*</code> — Notion's MCP endpoint, plus the static
+        <code>https://slipclip.todorx.dev/oauth-callback/*</code> — Notion's MCP endpoint, plus the static
         OAuth callback page used on Firefox for Android (where the <code>identity</code> API is
-        not available).</li>
+        not available). That one page is the only part of this website the extension can
+        reach, and it is only looked at during sign-in on Android.</li>
     </ul>
 
     <h2>This website</h2>
@@ -213,7 +214,7 @@
   </article>
 
   <footer class="colophon">
-    <span>SlipClip for Notion · v1.6.0 · by <a href="https://todorx.dev/">Todor Todorovski</a> · Not affiliated with Notion Labs, Inc.</span>
+    <span>SlipClip for Notion · v1.6.1 · by <a href="https://todorx.dev/">Todor Todorovski</a> · Not affiliated with Notion Labs, Inc.</span>
     <nav class="colophon-nav">
       <a href="index.html">Home</a>
       <a href="https://github.com/todorx/slipclip">GitHub</a>
