@@ -13,7 +13,7 @@
   ],
   "host_permissions": [
     "https://mcp.notion.com/*",
-    "https://slipclip.todorx.dev/*"
+    "https://slipclip.todorx.dev/oauth-callback/*"
   ],
   "declarative_net_request": {
     "rule_resources": [

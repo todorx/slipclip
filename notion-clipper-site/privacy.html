@@ -175,9 +175,10 @@
         endpoint rejects. No request is inspected, recorded or redirected, and the rule applies
         to no other address.</li>
       <li>Host access to <code>https://mcp.notion.com/*</code> and
-        <code>https://slipclip.todorx.dev/*</code> — Notion's MCP endpoint, plus the static
+        <code>https://slipclip.todorx.dev/oauth-callback/*</code> — Notion's MCP endpoint, plus the static
         OAuth callback page used on Firefox for Android (where the <code>identity</code> API is
-        not available).</li>
+        not available). That one page is the only part of this website the extension can
+        reach, and it is only looked at during sign-in on Android.</li>
     </ul>
 
     <h2>This website</h2>
