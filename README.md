@@ -87,13 +87,13 @@ The extension is the zip of `notion-clipper-source/`, with `manifest.json` at th
 npx -y web-ext build --source-dir notion-clipper-source --artifacts-dir dist --overwrite-dest
 ```
 
-Release Firefox needs a signed package, so the file on a GitHub release must come back from addons.mozilla.org. Upload `dist/*.zip` by hand, or sign with [AMO API credentials](https://addons.mozilla.org/developers/addon/api/key/):
+Firefox only installs signed packages, and Mozilla does the signing: upload `dist/*.zip` on the add-on's *Upload New Version* page on addons.mozilla.org (a listed version is signed once it is approved), or sign with [AMO API credentials](https://addons.mozilla.org/developers/addon/api/key/):
 
 ```bash
 npx -y web-ext sign --source-dir notion-clipper-source --channel unlisted --api-key "$AMO_JWT_ISSUER" --api-secret "$AMO_JWT_SECRET"
 ```
 
-`--channel unlisted` returns a self-distributable `.xpi`; `--channel listed` submits for review. The site's download button points at releases, so publish the signed file there first.
+`--channel unlisted` returns a self-distributable `.xpi`; `--channel listed` submits for review. Users install from the listing: the site's **Add to Firefox** button points at it and **Chrome & source** at this repository, so there is no GitHub release to publish.
 
 Firefox 140 is the floor (MV3 service workers); Chrome 120+ for DNR modifyHeaders. (`strict_min_version`): host permissions grant-at-install needs 127+, `data_collection_permissions` needs 140. Firefox for Android reads that key only from 142, which is why the manifest's `gecko_android` block sets 142 as the Android floor; the Android listing on AMO stays on.
 
